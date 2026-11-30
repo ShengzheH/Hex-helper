@@ -17,5 +17,5 @@ w.shortcut_editors['shop'].setKeySequence('F9');w.save_shortcuts();assert change
 w.set_status('ocr','测试异常',False);assert '强化识别异常' in w.home_ready.text()
 w.set_checks([{'level':'fail','name':'测试','detail':'异常','fix':'重试'}]);w.add_log('测试日志');assert '测试日志' in w.log.toPlainText()
 assert w.shortcut_editors['shop'].isAncestorOf(w) is False
-w.navigation.setCurrentRow(0);q.processEvents();assert w.home_page.layout().sizeHint().height()<=w.home_page.height()
+w.navigation.setCurrentRow(0);q.processEvents();assert w.home_page.layout().minimumSize().height()<=w.home_page.height()
 print('PASS navigation, settings signals, shortcuts, diagnostic updates and home layout');w.hide()

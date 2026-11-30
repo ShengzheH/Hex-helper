@@ -36,10 +36,19 @@ DEFAULTS = {
     "panel_opacity": 0.93,
     "overlay_safe": True,        # 防闪烁模式：面板不透明、不用“截屏排除”、三选一期间几乎不读屏幕
                                  #（开启显卡动态刷新率 G-Sync/FreeSync 时，半透明悬浮窗 + 频繁读屏容易闪屏甚至驱动重置）
+    "offer_display_mode": "simple",
     "offer_panel_secs": 25,      # 三选一推荐面板显示多少秒后自动收起（0 = 一直显示）；刷新出新选项会重新显示
     "check_update": False,        # 启动时到 GitHub 查一次有没有新版本（只提示，不会自动下载）
     "aug_notes": True,           # 三选一每张强化写明适合的套路、和已选强化的联动、配套出装
+    "shop_trigger_mode": "hold",
+    "shop_auto_hide_secs": 8,
+    "shop_display_mode": "simple",
+    "shop_simple_build_count": 3,
+    "shop_original_build_count": 3,
+    "shop_simple_purchase_status": False,
+    "shop_original_purchase_status": True,
     "preset": "standard",        # 面板信息量：standard 标准 / lite 精简（只留最关键的几行）
+    "champ_expand_mode": "single",
     "show_champ_select": True,   # 选人时显示英雄推荐卡片
     "show_shop_panel": True,     # 按住出装显示键时显示面板
     "show_offer_panel": True,    # 海克斯三选一时显示推荐面板
@@ -70,6 +79,10 @@ class Settings:
                     self.v["hotkeys"].update({a: b for a, b in val.items() if a in self.v["hotkeys"] and not (a == "shop" and b == "Ctrl+Alt+S")})
                 elif k in DEFAULTS:
                     self.v[k] = val
+            for mode in ("simple", "original"):
+                key = "shop_" + mode + "_build_count"
+                if key not in saved:
+                    self.v[key] = 3
         except (OSError, ValueError):
             pass
 

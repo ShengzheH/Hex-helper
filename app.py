@@ -114,6 +114,9 @@ class Helper(QObject):
         self.vq = queue.Queue()      # 主线程 → 画面线程的事件（按键/点击）
         self.offer_end, self._fg, self._seen_events = 0.0, True, set()
         self.game_no = 0             # 第几局（画面线程据此判断这局是否已量过商店位置）
+        self._offer_click = None
+        self._offer_observed = None
+        self._live_misses = 0
         self._gone = None            # 上一次三选一消失时的 (那组强化, 时间, 当时记录的选择)
         self.ocr = vision.OcrWorker(os.path.join(config.DATA_DIR, "ocr"), self.settings["region"])
         # 窗口
@@ -125,6 +128,8 @@ class Helper(QObject):
         self.side = ui.SidePanel(ui.Ctx(self.data, self.loader, self.settings))  # 各窗口各自按分辨率缩放
         self.side.equipment_lock_changed.connect(self.on_equipment_lock_changed)
         self.toast = Toast()
+        from feature_previews import FeaturePreviews
+        self.previews = FeaturePreviews(self)
         # 信号
         b = self.bus
         b.phase.connect(self.on_phase)
@@ -144,6 +149,7 @@ class Helper(QObject):
         c.toggle_side.connect(self.toggle_side)
         c.scale_changed.connect(self.change_scale)
         c.preview.connect(self.preview)
+        c.preview_requested.connect(self.preview_feature)
         c.refresh_data.connect(lambda: self.load_data(force=True))
         c.quit_requested.connect(self.quit)
         c.run_check.connect(self.run_selfcheck)
@@ -336,12 +342,24 @@ class Helper(QObject):
             self.stop.wait(1 if phase in ("ChampSelect", "Lobby", "Matchmaking", "ReadyCheck") or self.live is None else 5)
 
     def on_equipment_lock_changed(self):
+        if self.side.equipment_locked and self.settings["shop_trigger_mode"] == "press":
+            self._shop_until = time.monotonic() + max(1, int(self.settings["shop_auto_hide_secs"]))
+        else:
+            self._shop_until = 0.0
         self._sig = None
         self.refresh()
 
     def change_setting(self, key, val):
         """控制台里改了显示/功能开关：保存并立即重画。"""
         self.settings.set(key, val)
+        self.control.refresh_home_settings(self.settings)
+        if key in ("hotkeys", "shop_trigger_mode"):
+            self._shop_until = 0.0
+            self.set_shop(False, "按住快捷键")
+        if key == "shop_auto_hide_secs" and getattr(self, "_shop_until", 0) > time.monotonic():
+            self._shop_until = time.monotonic() + max(1, int(val))
+        if key in ("shop_trigger_mode", "shop_auto_hide_secs"):
+            self.refresh_shop_status()
         if key == "hotkeys":
             self.hk = {k: winfx.parse_hotkey(v) for k, v in val.items()}
             self.prev_keys = {}
@@ -353,15 +371,21 @@ class Helper(QObject):
             if int(val) > 0:
                 gen = self._offer_gen
                 QTimer.singleShot(int(val) * 1000, lambda: self.hide_offer_panel(gen))
+        if key == "champ_expand_mode":
+            self.cs.details_expanded = False
+            self.cs.expanded_hero = None
         if key == "import_item_set" and not val:
             self._item_set_for = None
         self.log("设置已保存：%s = %s" % (key, val))
         self._sig = None
-        if key == "offer_scale" and self._preview_visible and self.side.isVisible():
+        if key.startswith("shop_") and self._preview_visible and self.side.isVisible() and self.side._mode == "shop":
             self.side._last()
-        if key in ("preset", "aug_notes", "show_champ_select") and self.cs.isVisible():
+        if key in ("offer_scale", "offer_display_mode", "aug_notes") and self._preview_visible and self.side.isVisible() and self.side._mode in ("offer", "ov"):
+            self.side._last()
+        if key in ("preset", "aug_notes", "show_champ_select", "champ_expand_mode") and self.cs.isVisible():
             self.cs.render()
         self.refresh()
+        self.previews.refresh(key)
 
     def make_report(self, lcu):
         """对局结束：读赛后统计，算大腿分，交给界面画战报。客户端刚进结算页时数据可能还没准备好，重试几次。"""
@@ -464,6 +488,7 @@ class Helper(QObject):
                     self.cs.render()
                 self._sig = None
                 self.refresh()
+                self.previews.refresh("data")
             QTimer.singleShot(300, go)
 
     # ------------------------------------------------------------ 对局实时数据
@@ -670,12 +695,17 @@ class Helper(QObject):
                 pend_n = pend_n + 1 if key == pend_key else 1
                 pend_key = key
                 if (pend_n >= 2 or len(hits) >= max(3, len(cur or ()))) and key != cur:
-                    if cur and not set(key) & set(cur):
+                    action = getattr(self, "_offer_click", None)
+                    reroll = bool(action and action["zone"] == "reroll" and action["key"] == frozenset(cur or ())
+                                  and 0 <= now - action["at"] < 20)
+                    if cur and not set(key) & set(cur) and not reroll:
                         # 直接换成了完全不同的一组（连续升级时选完一组马上弹下一组）：先按“上一组已选择”结算，再显示新的
                         self.bus.offer.emit(None)
                     cur = key
                     self.bus.layout.emit("offer", layout.cards_extent(hits), False)   # 实测卡片左右边缘，面板据此避让
                     self.bus.offer.emit(hits)
+                if key == cur:
+                    self._offer_observed = (frozenset(key), t_scan)
                 if key == cur and not self.settings["overlay_safe"]:
                     ref = vision.grab(vision.crop_rect(rect, band), 64, 12)[:, :, :3].astype(np.int16)
                     ref_t = time.time()
@@ -693,7 +723,7 @@ class Helper(QObject):
 
     # ------------------------------------------------------------ 状态更新（主线程）
     def set_shop(self, state, why=""):
-        if why != "按住快捷键":
+        if why not in ("按住快捷键", "出装快捷键"):
             return
         self.shop_revision += 1
         self.shop_manual = state and why == "手动"
@@ -728,13 +758,18 @@ class Helper(QObject):
 
     def on_phase(self, phase):
         if phase in ("ChampSelect", "InProgress"):
+            self.previews.stop()
             self._preview_generation += 1
             self._preview_visible = False
         self.phase = phase
         if phase == "ChampSelect":
+            self._new_game_pending = True
             self.cs.dismissed = False
             self.cs.details_expanded = False
             self.chosen.clear()
+            self._offer_click = None
+            self.last_card_click = None
+            self.last_click = None
             if self.args.demo:
                 self.demo_t0 = None
         else:
@@ -782,6 +817,14 @@ class Helper(QObject):
         self.pool.submit(self._guard(read_cfg))
 
     def on_live(self, snap):
+        if snap is None:
+            self._live_misses = getattr(self, "_live_misses", 0) + 1
+            if self.live is not None and self._live_misses < 3:
+                return  # 一次 API 超时不代表对局结束，不清空当前强化界面
+        else:
+            self._live_misses = 0
+        if snap is not None:
+            self.previews.stop()
         was = self.live
         if snap and snap.get("mode") in NON_ARAM_MODES and not self.settings["any_mode"]:
             self.bus.status.emit("game", "当前对局不是大乱斗（%s），面板不显示" % snap["mode"], None)
@@ -802,10 +845,14 @@ class Helper(QObject):
             if was is not None:
                 self.refresh()
             return
-        if was is None or snap["time"] < self.prev_time - 5:
+        if self.game_no == 0 or getattr(self, "_new_game_pending", False) or snap["time"] < self.prev_time - 5:
+            self._new_game_pending = False
             self.chosen.clear()
             self.game_no += 1
             self._gone = None
+            self._offer_click = None
+            self.last_card_click = None
+            self.last_click = None
             self.log("检测到新对局")
             self.note_layout()
         self.prev_time = snap["time"]
@@ -849,6 +896,8 @@ class Helper(QObject):
                     self.log("三选一换成了新的一组，刚才其实是选择：补记“%s”" % self.data.augment_name(g[3]))
                     self._gone = None
                 self.offer_t0 = time.time()
+                self._offer_click = None
+                self.last_card_click = None
             if [h["aid"] for h in hits] != [h["aid"] for h in self.offer or []]:   # 新的一组选项（含刷新后）：重新显示
                 self.offer_hidden = False
                 self._offer_gen = getattr(self, "_offer_gen", 0) + 1
@@ -874,11 +923,52 @@ class Helper(QObject):
             self._sig = None
             self.refresh()
 
+    def capture_offer_click(self, rect, click):
+        """按下时绑定卡片 ID，避免 OCR 延迟或后续战场点击改变选择。"""
+        if not self.offer or not rect:
+            return
+        zone = self.click_zone(rect, click)
+        if zone not in ("card", "reroll", "hide"):
+            return
+        pending = getattr(self, "_offer_click", None)
+        if pending and pending["zone"] == "card" and 0 <= click[2] - pending["at"] < 3.5:
+            observed = getattr(self, "_offer_observed", None)
+            still_visible = bool(observed and observed[0] == pending["key"]
+                                 and observed[1] >= pending["at"] + 0.7)
+            if not still_visible:
+                return  # 等待选择动画结束；卡片/旧按钮所在区域的战场点击均不改写选择
+        aid = None
+        if zone == "card":
+            rel = (click[0] - rect[0]) / rect[2]
+            pick = min(self.offer, key=lambda h: abs(h["cx"] - rel))
+            if abs(pick["cx"] - rel) >= 0.2:
+                return
+            aid = pick["aid"]
+            self.last_card_click = click
+        self._offer_click = {"zone": zone, "aid": aid, "at": click[2],
+                             "key": frozenset(h["aid"] for h in self.offer)}
+
     def record_choice(self):
-        """三选一消失：用消失前最后一次鼠标点击的位置判断选了哪一个。"""
-        lc = self.last_click
+        """三选一消失：优先使用按下时绑定的卡片，避免后续点击和 OCR 更新干扰。"""
+        self._maybe = None
         rect = winfx.game_rect() or winfx.screen_rect()
-        if not lc or time.time() - lc[2] > 8:
+        action = getattr(self, "_offer_click", None)
+        if action is not None:
+            if action["at"] < getattr(self, "offer_t0", 0) or not 0 <= time.time() - action["at"] <= 20:
+                self.log("本轮没有有效的选择点击，未记录强化")
+                return
+            if action["zone"] != "card":
+                self.log("最后一次强化操作为%s，未记录选择" % ("刷新" if action["zone"] == "reroll" else "收起"))
+                return
+            aid = action["aid"]
+            if aid not in self.chosen:
+                self.chosen.append(aid)
+                self.log("已记录选择：" + self.data.augment_name(aid))
+                self.toast.say("已记录选择：%s（可用撤销键撤销）" % self.data.augment_name(aid), rect, 3000)
+                return aid
+            return
+        lc = self.last_click
+        if not lc or lc[2] < getattr(self, "offer_t0", 0) or not 0 <= time.time() - lc[2] <= 8:
             self.log("没有捕捉到选择点击，未记录（可手动忽略）")
             return
         zone = self.click_zone(rect, lc)
@@ -965,8 +1055,18 @@ class Helper(QObject):
         self.prev_keys = down
         active = ((self.args.demo or winfx.foreground_is_game()) and self.live is not None
                   and not self.control.settings_window.isActiveWindow())
-        held = active and not self.hidden_all and self.settings["show_shop_panel"] and not self.chatting and (down.get("shop", False) or not self.side.equipment_locked)
-        self.set_shop(bool(held), "按住快捷键")
+        allowed = active and not self.hidden_all and self.settings["show_shop_panel"] and not self.chatting
+        if not allowed:
+            self._shop_until = 0.0
+        if self.settings["shop_trigger_mode"] == "press":
+            now = time.monotonic()
+            if allowed and "shop" in edge:
+                self._shop_until = now + max(1, int(self.settings["shop_auto_hide_secs"]))
+            requested = now < getattr(self, "_shop_until", 0.0)
+        else:
+            requested = down.get("shop", False)
+        visible = allowed and (requested or not self.side.equipment_locked)
+        self.set_shop(bool(visible), "出装快捷键")
         if not active:
             return
         if not edge:
@@ -1014,8 +1114,7 @@ class Helper(QObject):
             if "_lb" in edge:
                 x, y = winfx.cursor_pos()
                 self.last_click = (x, y, time.time())
-                if self.offer and self.click_zone(winfx.game_rect(), self.last_click) == "card":
-                    self.last_card_click = self.last_click   # 三选一期间最后一次点在卡片上的位置（判断“收起”是否其实是选择）
+                self.capture_offer_click(winfx.game_rect() or winfx.screen_rect(), self.last_click)
                 self.vq.put("click")
 
     def toast_async(self, text, rect):
@@ -1023,7 +1122,9 @@ class Helper(QObject):
         QTimer.singleShot(0, lambda: self.toast.say(text, rect, 5000))
 
     def refresh_shop_status(self):
-        self.bus.status.emit("shop", "按住 %s 显示出装，松开隐藏；可在设置中改键" % self.settings["hotkeys"]["shop"], True)
+        key = self.settings["hotkeys"]["shop"]
+        text = ("按一下 %s 显示出装，%d 秒后自动隐藏；再次按键重新计时" % (key, self.settings["shop_auto_hide_secs"])) if self.settings["shop_trigger_mode"] == "press" else "按住 %s 显示出装，松开隐藏" % key
+        self.bus.status.emit("shop", text + "；可在设置中更改", True)
 
     # ------------------------------------------------------------ 环境自检
     def run_selfcheck(self):
@@ -1063,6 +1164,7 @@ class Helper(QObject):
         self.settings.set("dock_side", "left" if self.settings["dock_side"] == "right" else "right")
         self._sig = None
         self.refresh()
+        self.previews.refresh("dock_side")
 
     def change_scale(self, delta):
         v = round(min(1.6, max(0.8, float(self.settings["ui_scale"]) + delta)), 2)
@@ -1073,61 +1175,14 @@ class Helper(QObject):
         if self.cs.isVisible():
             self.cs.render()
         self.refresh()
+        self.previews.refresh("ui_scale")
 
     def preview(self):
-        """不开游戏也能看到对局内面板的样子：依次展示商店面板和海克斯面板。"""
-        summary = self.data.meta.get("summary")
-        if not summary:
-            self.log("英雄数据尚未就绪，加载完成后即可预览")
-            return
-        if self.live or self.phase in ("ChampSelect", "InProgress"):
-            self.log("请在对局外预览，当前继续显示实战推荐")
-            return
-        hid = min(summary, key=lambda k: summary[k]["rank"])
-        self._preview_generation += 1
-        generation = self._preview_generation
-        game = self.game_no
-        rect = winfx.screen_rect()
+        """兼容旧入口，只打开出装预览。"""
+        self.preview_feature("shop")
 
-        def active():
-            return generation == self._preview_generation and game == self.game_no and not self.hidden_all and not self.stop.is_set()
-
-        def prep():
-            self.data.ensure_detail(hid, offline=True) or self.data.ensure_detail(hid)
-            QTimer.singleShot(0, self, show_shop)
-
-        def show_shop():
-            if not active():
-                return
-            builds = self.data.builds(hid, 1)
-            items = builds[0]["items"] if builds else []
-            owned = [items[0]["itemId"]] if items else []
-            self._preview_visible = True
-            self.side.show_shop(hid, owned, 2200, rect)
-            QTimer.singleShot(6000, self, show_offer)
-
-        def finish():
-            if active():
-                self._preview_visible = False
-                self.side.dismiss()
-                self._sig = None
-                self.refresh()
-
-        def show_offer():
-            if not active():
-                return
-            det = self.data.detail_cached(hid) or {}
-            by_rarity = det.get("allAugmentsByRarity", {})
-            rows = max(by_rarity.values(), key=len, default=[])
-            ids = [row["augmentId"] for row in rows[:3]]
-            if len(ids) < 3:
-                self.log("该英雄的强化样本不足，已结束预览")
-                finish()
-                return
-            self.side.show_offer(hid, advisor.evaluate_offer(self.data, hid, ids, []), rect)
-            QTimer.singleShot(8000, self, finish)
-
-        self.pool.submit(self._guard(prep))
+    def preview_feature(self, kind):
+        self.previews.open(kind)
 
     # ------------------------------------------------------------ 演示流程（--demo）
     def demo_timeline(self):
@@ -1148,6 +1203,7 @@ class Helper(QObject):
             fn()
 
     def quit(self):
+        self.previews.stop()
         self.stop.set()
         self.ocr.stop()
         self.qapp.quit()

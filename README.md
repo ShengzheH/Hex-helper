@@ -2,6 +2,8 @@
 
 # Hex Helper · 英雄联盟海克斯大乱斗助手
 
+> 本仓库包含经原作者授权维护的界面与交互修改，详见 [完整改动说明](docs/LOCAL_CHANGES.md)。下方“正式版”下载和版本信息来自原作者；本分支最新修改尚未重新发布安装包。
+
 Windows 桌面助手，适用于英雄联盟海克斯大乱斗（ARAM Mayhem）。选人时比较英雄强度，打开商店时查看出装，选择强化时根据当前英雄和已选强化比较候选项。
 
 **[下载最新正式版](https://github.com/steampunkboy666/Hex-helper/releases/latest)**　·　[版本记录](https://github.com/steampunkboy666/Hex-helper/releases)　·　[反馈问题](https://github.com/steampunkboy666/Hex-helper/issues/new/choose)
@@ -16,7 +18,7 @@ Windows 桌面助手，适用于英雄联盟海克斯大乱斗（ARAM Mayhem）�
 
 1. 在对应发布页的 **Assets** 中下载 Windows x64 的 `.exe` 文件，放到固定文件夹。适用于 64 位 Windows 10 / 11，无需安装 Python。
 2. 双击启动并完成 Windows 管理员确认。按**游戏内文字**选择「国服 · 简体中文」或「台服 · 繁體中文」。控制台会显示数据来源、客户端连接状态和 OCR 引擎。
-3. 打开英雄联盟，进入海克斯大乱斗。游戏窗口建议使用「无边框」。也可以先点控制台的「预览效果」查看面板。
+3. 打开英雄联盟，进入海克斯大乱斗。游戏窗口建议使用「无边框」。也可以在各功能设置页点击对应预览按钮查看面板。
 
 升级前从系统托盘退出旧版，再把新 EXE 放回同一文件夹，即可沿用旁边 `data/` 中的设置和缓存。各版本发布页均提供附件的 SHA-256，可在 PowerShell 中用 `Get-FileHash .\文件名.exe` 核对。
 
