@@ -25,7 +25,15 @@ h.data.meta["summary"] = {hid: h.data.summary(hid)}
 h.control.resize(580, 480)
 h.control.show()
 q.processEvents()
-assert h.control.findChild(QScrollArea).verticalScrollBar().maximum() > 0
+assert h.control.layout().sizeHint().height() <= h.control.height()
+h.control.open_settings()
+q.processEvents()
+assert h.control.stack.currentIndex() == 1
+h.control.navigation.setCurrentRow(6)
+q.processEvents()
+assert h.control.stack.currentWidget().findChild(QScrollArea) is None
+h.control.navigation.setCurrentRow(0)
+h.control.settings_window.hide()
 calls = []
 for name in ("show_shop", "show_offer", "dismiss"):
     original = getattr(h.side, name)
